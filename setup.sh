@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# setup_nextcloud.sh — re-runnable; safe to execute after a previous failure
+# setup_nextcloud.sh — re-runnable; resilient download with fallbacks
 
 set -e
 
@@ -15,9 +15,12 @@ NEXTCLOUD_DIR="$PREFIX/share/apache2/default-site/htdocs/nextcloud"
 DATA_DIR="$HOME/nextcloud-data"
 MYSQL_DIR="$PREFIX/var/lib/mysql"
 ZIP_FILE="/tmp/nextcloud.zip"
-DOWNLOAD_URL="https://download.nextcloud.com/server/releases/latest.zip"
+HTDOCS_DIR="$PREFIX/share/apache2/default-site/htdocs"
 
-# ── Helper: fail loudly ────────────────────────────────────
+# Download sources in order of preference
+LATEST_URL="https://download.nextcloud.com/server/releases/latest.zip"
+UPDATER_API="https://updates.nextcloud.com/updater_server/latest"
+
 fail() {
     echo "❌ ERROR: $1" >&2
     exit 1
@@ -35,7 +38,6 @@ echo "[2/5] Starting MariaDB and creating the Nextcloud database..."
 pgrep mariadbd >/dev/null || mariadbd-safe &
 sleep 5
 
-# Use the CURRENT client name: mariadb (not mysql)
 mariadb -u root <<EOF || fail "Database/user creation failed"
 CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\`;
 CREATE USER IF NOT EXISTS '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASSWORD}';
@@ -44,33 +46,82 @@ FLUSH PRIVILEGES;
 EOF
 
 echo "[3/5] Downloading and extracting Nextcloud..."
-mkdir -p "$NEXTCLOUD_DIR"
 
-# If a previous extraction left a partial/broken directory, clean it up first.
+# ── Clean up any partial/broken extraction from a previous failed run ──
 if [ -d "$NEXTCLOUD_DIR" ] && [ ! -f "$NEXTCLOUD_DIR/occ" ]; then
-    echo "  Partial extraction detected — removing stale Nextcloud directory..."
+    echo "  Partial extraction detected — removing stale directory..."
     rm -rf "$NEXTCLOUD_DIR"
 fi
 
 if [ ! -f "$NEXTCLOUD_DIR/occ" ]; then
-    # Remove any stale zip from the failed previous run
-    rm -f "$ZIP_FILE"
+    rm -f "$ZIP_FILE"  # remove any stale zip
 
-    echo "  Downloading Nextcloud..."
-    # Do NOT use -q here; let wget show its own errors
-    if ! wget --timeout=0 --tries=3 -O "$ZIP_FILE" "$DOWNLOAD_URL"; then
-        echo "  wget failed. Trying curl as a fallback..."
-        curl -L --retry 3 -o "$ZIP_FILE" "$DOWNLOAD_URL" || fail "Download failed with both wget and curl"
+    download_ok=0
+
+    # ── Attempt 1: official latest.zip ──────────────────────
+    echo "  Attempt 1: downloading latest.zip from download.nextcloud.com..."
+    if wget --timeout=0 --tries=2 -O "$ZIP_FILE" "$LATEST_URL"; then
+        download_ok=1
+    else
+        echo "  Attempt 1 failed (404 or connection error)."
     fi
 
-    # Verify the zip is actually valid before extracting
-    if ! unzip -t "$ZIP_FILE" >/dev/null; then
+    # ── Attempt 2: resolve the current version via the updater API ──
+    if [ "$download_ok" -eq 0 ]; then
+        echo "  Attempt 2: querying Nextcloud updater API for the current version..."
+        # The updater API returns JSON; extract the version and construct the URL.
+        version=$(curl -fsSL "$UPDATER_API" 2>/dev/null | grep -o '"version":"[^"]*"' | cut -d'"' -f4 || true)
+        if [ -n "$version" ]; then
+            echo "  Updater API reports version: $version"
+            versioned_url="https://download.nextcloud.com/server/releases/nextcloud-${version}.zip"
+            echo "  Trying versioned URL: $versioned_url"
+            if wget --timeout=0 --tries=2 -O "$ZIP_FILE" "$versioned_url"; then
+                download_ok=1
+            else
+                echo "  Attempt 2 failed."
+            fi
+        else
+            echo "  Updater API did not return a version; skipping."
+        fi
+    fi
+
+    # ── Attempt 3: GitHub Releases as a final fallback ──────
+    if [ "$download_ok" -eq 0 ]; then
+        echo "  Attempt 3: falling back to GitHub Releases..."
+        # Fetch the latest release tag from the GitHub API
+        gh_tag=$(curl -fsSL "https://api.github.com/repos/nextcloud/server/releases/latest" \
+            | grep -o '"tag_name": *"[^"]*"' | cut -d'"' -f4 || true)
+        if [ -n "$gh_tag" ]; then
+            echo "  GitHub latest tag: $gh_tag"
+            gh_url="https://github.com/nextcloud/server/releases/download/${gh_tag}/nextcloud-${gh_tag}.zip"
+            echo "  Trying GitHub URL: $gh_url"
+            if wget --timeout=0 --tries=2 -O "$ZIP_FILE" "$gh_url"; then
+                download_ok=1
+            else
+                echo "  Attempt 3 failed."
+            fi
+        else
+            echo "  Could not determine GitHub latest tag."
+        fi
+    fi
+
+    # ── Validate the downloaded archive ──────────────────────
+    if [ "$download_ok" -ne 1 ]; then
+        fail "All download sources failed. Check your network and try again later."
+    fi
+
+    echo "  Validating downloaded archive..."
+    if ! unzip -t "$ZIP_FILE" >/dev/null 2>&1; then
         rm -f "$ZIP_FILE"
-        fail "Downloaded archive is corrupt. Re-run the script to retry the download."
+        fail "Downloaded archive is corrupt. Re-run the script to retry."
     fi
 
     echo "  Extracting Nextcloud..."
-    unzip -o "$ZIP_FILE" -d "$PREFIX/share/apache2/default-site/htdocs/" || fail "Extraction failed"
+    mkdir -p "$HTDOCS_DIR"
+    if ! unzip -o "$ZIP_FILE" -d "$HTDOCS_DIR"; then
+        rm -f "$ZIP_FILE"
+        fail "Extraction failed. Re-run the script to retry."
+    fi
     rm -f "$ZIP_FILE"
 
     if [ ! -f "$NEXTCLOUD_DIR/occ" ]; then
@@ -85,8 +136,6 @@ mkdir -p "$DATA_DIR"
 chmod 750 "$DATA_DIR"
 
 echo "[4/5] Installing Nextcloud via occ..."
-# occ maintenance:install is idempotent-ish: if already installed it may fail,
-# so we check first.
 if ! php "$NEXTCLOUD_DIR/occ" status >/dev/null 2>&1; then
     php "$NEXTCLOUD_DIR/occ" maintenance:install \
         --database "mysql" \
